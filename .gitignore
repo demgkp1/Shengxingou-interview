@@ -1,0 +1,18 @@
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+
+# Python virtual environments and bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Runtime persistence, caches, and OS files
+data/
+.pytest_cache/
+.DS_Store
+
+# Internal task specification
+shengxingou-agent-taskbook.md
