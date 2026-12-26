@@ -14,5 +14,6 @@ data/
 .pytest_cache/
 .DS_Store
 
-# Internal task specification
+# Internal task specification & local interview prep
 shengxingou-agent-taskbook.md
+docs/interview_prep_all_9_questions.md
