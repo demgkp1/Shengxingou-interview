@@ -1,13 +1,4 @@
-"""Parser for normalizing raw LLM outputs into structured thoughts, tool calls, and replies.
-
-Design rationale:
-- Models may expose chain-of-thought either via provider-native `reasoning_content`
-  or inline `<thought>...</thought>` tags; normalizing both keeps trace logs consistent
-  while preventing internal reasoning from leaking into user-facing replies.
-- Malformed or non-object JSON in tool arguments is captured as `parse_error` rather
-  than raising an exception, so the agent runtime can feed a structured validation
-  error back to the LLM in a `role="tool"` message and let it self-correct.
-"""
+"""Normalize raw LLM outputs into structured thoughts, tool calls, and final replies."""
 
 from __future__ import annotations
 
@@ -16,13 +7,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-_THOUGHT_TAG_RE = re.compile(r"<thought>(.*?)</thought>", re.IGNORECASE | re.DOTALL)
+_THOUGHT_RE = re.compile(r"<thought>(.*?)</thought>", re.IGNORECASE | re.DOTALL)
 
 
 @dataclass(slots=True)
 class RawToolCall:
-    """Raw tool call assembled from an LLM response or SSE delta stream."""
-
     id: str
     name: str
     arguments_raw: str
@@ -30,8 +19,6 @@ class RawToolCall:
 
 @dataclass(slots=True)
 class ToolCallRequest:
-    """Normalized tool invocation request ready for registry validation/execution."""
-
     id: str
     name: str
     arguments: dict[str, Any] | None
@@ -41,8 +28,6 @@ class ToolCallRequest:
 
 @dataclass(slots=True)
 class ParsedLLMOutput:
-    """Structured result of parsing one LLM round."""
-
     thought: str | None
     tool_calls: list[ToolCallRequest]
     final_answer: str | None
@@ -50,82 +35,39 @@ class ParsedLLMOutput:
     parse_errors: list[str] = field(default_factory=list)
 
 
+def _decode_tool_args(name: str, raw_args: str) -> tuple[dict[str, Any] | None, str | None]:
+    # Capture bad JSON as parse_error instead of raising so the LLM can self-repair next round.
+    if not raw_args.strip():
+        return {}, None
+    try:
+        decoded = json.loads(raw_args)
+    except json.JSONDecodeError as exc:
+        return None, f"Tool '{name}' received invalid JSON arguments: {exc.msg} (line {exc.lineno}, col {exc.colno})"
+    if not isinstance(decoded, dict):
+        return None, f"Tool '{name}' arguments must be a JSON object, got {type(decoded).__name__}"
+    return decoded, None
+
+
 def parse_llm_response(
     content: str,
     raw_tool_calls: list[RawToolCall] | None = None,
     reasoning_content: str | None = None,
 ) -> ParsedLLMOutput:
-    """Parse raw LLM text, optional reasoning, and raw tool calls without crashing on bad JSON."""
+    """Extract thoughts/reasoning, parse tool call JSON safely, and separate intermediate narration."""
     raw_content = content or ""
-    thought_parts: list[str] = []
-
-    if reasoning_content and reasoning_content.strip():
-        thought_parts.append(reasoning_content.strip())
-
-    for match in _THOUGHT_TAG_RE.finditer(raw_content):
-        extracted = match.group(1).strip()
-        if extracted:
-            thought_parts.append(extracted)
-
-    clean_content = _THOUGHT_TAG_RE.sub("", raw_content).strip()
+    thoughts = [reasoning_content.strip()] if reasoning_content and reasoning_content.strip() else []
+    thoughts.extend(m.group(1).strip() for m in _THOUGHT_RE.finditer(raw_content) if m.group(1).strip())
+    clean_content = _THOUGHT_RE.sub("", raw_content).strip()
 
     tool_calls: list[ToolCallRequest] = []
-    parse_errors: list[str] = []
-
     for raw_tc in raw_tool_calls or []:
         raw_args = raw_tc.arguments_raw or ""
-        arguments: dict[str, Any] | None
-        parse_error: str | None = None
+        arguments, error = _decode_tool_args(raw_tc.name, raw_args)
+        tool_calls.append(ToolCallRequest(raw_tc.id, raw_tc.name, arguments, raw_args, error))
+    parse_errors = [tc.parse_error for tc in tool_calls if tc.parse_error]
 
-        if not raw_args.strip():
-            arguments = {}
-        else:
-            # Capture invalid JSON or non-object payloads as parse_error instead of raising:
-            # crashing aborts the entire turn, whereas surfacing the error lets the runtime
-            # return a structured tool failure so the LLM can repair its arguments next round.
-            try:
-                decoded = json.loads(raw_args)
-            except json.JSONDecodeError as exc:
-                arguments = None
-                parse_error = (
-                    f"Tool '{raw_tc.name}' received invalid JSON arguments: "
-                    f"{exc.msg} (line {exc.lineno}, column {exc.colno})"
-                )
-                parse_errors.append(parse_error)
-            else:
-                if isinstance(decoded, dict):
-                    arguments = decoded
-                else:
-                    arguments = None
-                    parse_error = (
-                        f"Tool '{raw_tc.name}' arguments must decode to a JSON object, "
-                        f"got {type(decoded).__name__}"
-                    )
-                    parse_errors.append(parse_error)
-
-        tool_calls.append(
-            ToolCallRequest(
-                id=raw_tc.id,
-                name=raw_tc.name,
-                arguments=arguments,
-                raw_arguments=raw_args,
-                parse_error=parse_error,
-            )
-        )
-
-    if tool_calls:
-        # Any text emitted alongside tool calls is intermediate planning/narration, not a final reply.
-        if clean_content:
-            thought_parts.append(clean_content)
-        final_answer: str | None = None
-    else:
-        final_answer = clean_content.strip()
-
-    thought = "\n".join(thought_parts) if thought_parts else None
+    if tool_calls and clean_content:
+        thoughts.append(clean_content)
     return ParsedLLMOutput(
-        thought=thought,
-        tool_calls=tool_calls,
-        final_answer=final_answer,
-        raw_content=raw_content,
-        parse_errors=parse_errors,
+        "\n".join(thoughts) or None, tool_calls, None if tool_calls else clean_content, raw_content, parse_errors
     )
