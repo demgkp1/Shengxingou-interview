@@ -46,6 +46,9 @@ AI 辅助编码最容易踩的坑有两个：一是“一条大 Prompt 一把梭
 > “接入本地 OpenAI 兼容服务（`Qwen4-35B-A3B`）验证 5 个真实场景：多步计算、同轮并行调用 `get_weather` + `todo(add)`、查询火星天气与除零报错自恢复、双 Session（`work`/`travel`）完全隔离、重启重构 `MiniAgent` 后追问历史。逐项核查流式输出格式、Trace 与落盘文件。”
 
 - **落地结果**：直接捕获了 Mock 无法暴露的“工具轮流式过渡正文与下轮终态回复粘连”问题，并验证了真实模型依据结构化错误提示自主纠偏的完整闭环。
+- **KV 前缀复用实测观测（`Qwen4-35B-A3B` / Strata 64K）**：
+  - 12 轮连续联调中，静态前缀（System + Tools Schema）稳定命中复用，KV VRAM 命中率达 `97.77%–99.82%`；复测中 Round 1 冷读 `797` tokens 耗时 `831 ms`，Round 2（叠加工具结果总 `928` tokens）实际复用 **`793 / 928` tokens（85.5%）**，仅新算 `135` tokens 耗时 `425 ms`。
+  - 同时在服务端日志捕获到 `reasoning not restored` 告警：因 `mini-agent` 主动从历史消息剥离旧轮次 `reasoning_content` 以省上下文，导致引擎回溯匹配完整历史序列时出现增量偏移——直观验证了“剥离思考省上下文 Token”与“保持历史完全一致吃满前缀缓存”之间的真实工程权衡。
 
 ### 2.4 离线可复现测试矩阵 Prompt
 > “仅使用标准库 `unittest`（零外部 API Key 与网络访问）构建分层测试：用 `MockLLMClient` 覆盖主循环、Schema 校验/超时/幂等保护、原子组压缩与双窗口重启恢复；用 `httpx.MockTransport` 覆盖 SSE 分片拼包、首包前/后重试边界与 `stream_options` 400 降级；每条用例使用临时目录自动清理。”

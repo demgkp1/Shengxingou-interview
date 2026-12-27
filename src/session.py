@@ -35,19 +35,34 @@ class SessionData:
         msgs = [m for m in data["messages"] if isinstance(m, dict)] if isinstance(data.get("messages"), list) else []
         todos = [t for t in data["todos"] if isinstance(t, dict)] if isinstance(data.get("todos"), list) else []
         created = str(data.get("created_at") or _utc_now())
-        return cls(str(data.get("session_id") or "default"), msgs, str(data.get("summary", "")), todos, created, str(data.get("updated_at") or created))
+        summary = "" if data.get("summary") is None else str(data["summary"])
+        return cls(str(data.get("session_id") or "default"), msgs, summary, todos, created, str(data.get("updated_at") or created))
 
 class SessionStore:
     def __init__(self, sessions_dir: Path | str) -> None:
         self.sessions_dir = Path(sessions_dir)
     def _path(self, session_id: str) -> Path:
         return self.sessions_dir / f"{_safe_id(session_id)}.json"
+    @staticmethod
+    def _quarantine_corrupt(path: Path) -> None:
+        if path.is_file():
+            try:
+                os.replace(path, path.with_name(f"{path.name}.corrupt"))
+            except OSError:
+                pass
     def load(self, session_id: str) -> SessionData:
+        path = self._path(session_id)
         try:
-            raw = json.loads(self._path(session_id).read_text(encoding="utf-8"))
+            raw = json.loads(path.read_text(encoding="utf-8"))
         except (FileNotFoundError, IsADirectoryError):
             return SessionData(session_id=session_id)
-        return SessionData.from_dict({**raw, "session_id": raw.get("session_id") or session_id}) if isinstance(raw, dict) else SessionData(session_id=session_id)
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+            self._quarantine_corrupt(path)
+            return SessionData(session_id=session_id)
+        if not isinstance(raw, dict):
+            self._quarantine_corrupt(path)
+            return SessionData(session_id=session_id)
+        return SessionData.from_dict({**raw, "session_id": raw.get("session_id") or session_id})
     def save(self, session: SessionData) -> None:
         session.updated_at = _utc_now()
         target = self._path(session.session_id)
@@ -74,7 +89,7 @@ class SessionStore:
         for p in (p for p in self.sessions_dir.glob("*.json") if not p.name.startswith(".")):
             try:
                 raw = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
             if isinstance(raw, dict) and isinstance(raw.get("session_id"), str) and raw["session_id"]:
                 ids.add(raw["session_id"])

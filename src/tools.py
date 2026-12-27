@@ -39,7 +39,7 @@ class ToolExecutionResult:
 
     def to_tool_message_content(self) -> str:
         body = {"ok": True, "tool": self.tool_name, "result": self.output} if self.ok else {"ok": False, "tool": self.tool_name, "error_type": self.error_type, "error": self.error_message, "hint": "请检查错误信息，修正参数或更换策略。"}
-        return json.dumps(body, ensure_ascii=False, default=str)
+        return json.dumps(body, ensure_ascii=False, default=str, allow_nan=False)
 
 _TYPES: dict[str, Callable[[Any], bool]] = {
     "string": lambda v: isinstance(v, str), "boolean": lambda v: isinstance(v, bool), "null": lambda v: v is None,
@@ -122,12 +122,13 @@ _UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
 _MATH_FUNCS: dict[str, Callable[..., Any]] = {"abs": abs, "round": round, "min": min, "max": max, "sqrt": math.sqrt}
 
 def _eval_math(node: ast.AST) -> int | float:
-    if isinstance(node, ast.Expression): return _eval_math(node.body)
+    if isinstance(node, ast.Expression):
+        return _eval_math(node.body)
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-        return node.value
-    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
-        return _UNARY_OPS[type(node.op)](_eval_math(node.operand))
-    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+        val: int | float = node.value
+    elif isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
+        val = _UNARY_OPS[type(node.op)](_eval_math(node.operand))
+    elif isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
         l, r = _eval_math(node.left), _eval_math(node.right)
         if (isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and r == 0) or (isinstance(node.op, ast.Pow) and l == 0 and r < 0):
             raise ValueError("除数不能为零")
@@ -148,7 +149,7 @@ def _eval_math(node: ast.AST) -> int | float:
     else:
         raise ValueError(f"不支持的表达式语法: {type(node).__name__}")
     if isinstance(val, complex) or (isinstance(val, float) and not math.isfinite(val)):
-        raise ValueError("数值运算溢出或结果无效")
+        raise ValueError("计算结果溢出或非有限数值")
     return val
 
 def _handle_calculator(args: dict[str, Any], _ctx: ToolContext) -> dict[str, Any]:

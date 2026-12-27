@@ -33,6 +33,31 @@ class AgentConfig:
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
 
 
+def _parse_env_value(raw_val: str) -> str:
+    val = raw_val.strip()
+    if not val:
+        return ""
+    if val[0] in ("'", '"'):
+        quote, out, i = val[0], [], 1
+        while i < len(val):
+            ch = val[i]
+            if quote == '"' and ch == "\\" and i + 1 < len(val) and val[i + 1] in ('"', "\\"):
+                out.append(val[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                rest = val[i + 1 :].strip()
+                if not rest or rest.startswith("#"):
+                    return "".join(out)
+                break
+            out.append(ch)
+            i += 1
+    for idx, ch in enumerate(val):
+        if ch == "#" and (idx == 0 or val[idx - 1].isspace()):
+            return val[:idx].rstrip()
+    return val
+
+
 def load_dotenv(dotenv_path: Path | str = ".env") -> dict[str, str]:
     """Parse KEY=VALUE lines from .env without overriding existing shell env vars."""
     path = Path(dotenv_path)
@@ -45,22 +70,22 @@ def load_dotenv(dotenv_path: Path | str = ".env") -> dict[str, str]:
             continue
         if line.startswith("export "):
             line = line[7:].strip()
-        key, val = (part.strip() for part in line.split("=", 1))
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
+        raw_key, raw_val = line.split("=", 1)
+        key, val = raw_key.strip(), _parse_env_value(raw_val)
         if key:
             loaded[key] = val
             os.environ.setdefault(key, val)
     return loaded
 
 
-def _env_num(name: str, default: int | float, cast: type[int] | type[float]) -> Any:
+def _env_num(name: str, default: int | float, cast: type[int] | type[float], *, allow_zero: bool = False) -> Any:
     raw = os.getenv(name, "").strip()
     if not raw:
         return default
     val = cast(raw)
-    if val <= 0:
-        raise ValueError(f"{name} must be > 0, got {val}")
+    if val < 0 or (val == 0 and not allow_zero):
+        op = ">=" if allow_zero else ">"
+        raise ValueError(f"{name} must be {op} 0, got {val}")
     return val
 
 
@@ -82,10 +107,10 @@ def load_config(
         llm_model=os.getenv("LLM_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
         llm_api_key=api_key,
         llm_timeout_seconds=_env_num("LLM_TIMEOUT_SECONDS", 30.0, float),
-        llm_max_retries=_env_num("LLM_MAX_RETRIES", 2, int),
-        llm_retry_base_delay=_env_num("LLM_RETRY_BASE_DELAY", 0.5, float),
+        llm_max_retries=_env_num("LLM_MAX_RETRIES", 2, int, allow_zero=True),
+        llm_retry_base_delay=_env_num("LLM_RETRY_BASE_DELAY", 0.5, float, allow_zero=True),
         tool_timeout_seconds=_env_num("TOOL_TIMEOUT_SECONDS", 5.0, float),
-        tool_max_retries=_env_num("TOOL_MAX_RETRIES", 1, int),
+        tool_max_retries=_env_num("TOOL_MAX_RETRIES", 1, int, allow_zero=True),
         max_rounds=_env_num("MAX_ROUNDS", 8, int),
         max_context_tokens=_env_num("MAX_CONTEXT_TOKENS", 4000, int),
         max_tool_output_chars=_env_num("MAX_TOOL_OUTPUT_CHARS", 1500, int),

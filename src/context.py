@@ -9,6 +9,9 @@ from src.session import SessionData
 
 _MAX_SUMMARY_CHARS = 800
 _MESSAGE_OVERHEAD_TOKENS = 4
+_COMPACT_MARKER = "\n...[已压缩截断]"
+_COMPACT_MIN = "[已压缩截断]"
+_COMPACT_HEAD_CHARS = 120
 
 def estimate_tokens(text: str) -> int:
     """Estimate tokens: CJK ~1.5 chars/token, non-CJK ~4 chars/token."""
@@ -108,17 +111,66 @@ class ContextManager:
         if summary:
             head.append({"role": "system", "content": f"[历史对话摘要]\n{summary}"})
         return head + [dict(m) for g in groups for m in g]
-    def build_messages(self, *, system_prompt: str, session: SessionData) -> ContextBuildResult:
+    @staticmethod
+    def _trim_tool_messages(assembled: list[dict[str, Any]], msg_budget: int) -> bool:
+        trimmed = False
+        fixed_tokens = estimate_messages_tokens([m for m in assembled if m.get("role") != "tool"])
+        min_floor = _COMPACT_HEAD_CHARS if fixed_tokens >= msg_budget else 0
+        while estimate_messages_tokens(assembled) > msg_budget:
+            candidates = [
+                (len(m["content"]), idx)
+                for idx, m in enumerate(assembled)
+                if m.get("role") == "tool"
+                and isinstance(m.get("content"), str)
+                and m["content"] != _COMPACT_MIN
+                and (not min_floor or len(m["content"].removesuffix(_COMPACT_MARKER)) > min_floor)
+            ]
+            if not candidates:
+                break
+            _, idx = max(candidates)
+            raw = assembled[idx]["content"]
+            base = raw.removesuffix(_COMPACT_MARKER)
+            if min_floor:
+                assembled[idx]["content"] = f"{base[:min_floor]}{_COMPACT_MARKER}"
+            else:
+                excess = estimate_messages_tokens(assembled) - msg_budget
+                cur_toks = estimate_tokens(raw)
+                if cur_toks - excess <= estimate_tokens(_COMPACT_MIN) and len(base) <= _COMPACT_HEAD_CHARS:
+                    assembled[idx]["content"] = _COMPACT_MIN if len(base) <= 24 else f"{base[: max(16, len(base) // 2)]}{_COMPACT_MARKER}"
+                else:
+                    ratio = max(0.1, (cur_toks - excess) / max(1, cur_toks))
+                    target = max(_COMPACT_HEAD_CHARS if len(base) > _COMPACT_HEAD_CHARS else 16, int(len(base) * ratio) - len(_COMPACT_MARKER))
+                    keep = min(len(base) - 1, target)
+                    assembled[idx]["content"] = f"{base[:keep]}{_COMPACT_MARKER}" if keep > 0 else _COMPACT_MIN
+            trimmed = True
+        return trimmed
+    def build_messages(
+        self,
+        *,
+        system_prompt: str,
+        session: SessionData,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> ContextBuildResult:
+        schema_tokens = estimate_tokens(json.dumps(tools, ensure_ascii=False, default=str)) if tools else 0
         groups = _partition_atomic_groups(session.messages)
         assembled = self._assemble(system_prompt, session.summary, groups)
-        estimated, evicted, summary_updated = estimate_messages_tokens(assembled), 0, False
+        estimated, evicted, summary_updated, compressed = estimate_messages_tokens(assembled) + schema_tokens, 0, False, False
         while estimated > self.max_context_tokens and len(groups) > self.min_recent_groups:
             evicted += 1
+            compressed = True
             updated = _append_summary(session.summary, _summarize_group(groups.pop(0)))
             if updated != session.summary:
                 session.summary, summary_updated = updated, True
             assembled = self._assemble(system_prompt, session.summary, groups)
-            estimated = estimate_messages_tokens(assembled)
+            estimated = estimate_messages_tokens(assembled) + schema_tokens
         if evicted > 0:
             session.messages = [m for g in groups for m in g]
-        return ContextBuildResult(assembled, estimated, evicted > 0, evicted, summary_updated)
+        if estimated > self.max_context_tokens:
+            if session.summary:
+                assembled = self._assemble(system_prompt, "", groups)
+                estimated = estimate_messages_tokens(assembled) + schema_tokens
+                compressed = True
+            if estimated > self.max_context_tokens and self._trim_tool_messages(assembled, self.max_context_tokens - schema_tokens):
+                estimated = estimate_messages_tokens(assembled) + schema_tokens
+                compressed = True
+        return ContextBuildResult(assembled, estimated, compressed, evicted, summary_updated)

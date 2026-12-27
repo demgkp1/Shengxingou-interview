@@ -1,23 +1,26 @@
-"""Comprehensive offline test suite for mini-agent covering all 11 core scenarios."""
+"""Comprehensive offline test suite for mini-agent covering core scenarios and regressions."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 
 from src.agent import MiniAgent, build_agent
-from src.config import AgentConfig
+from src.config import AgentConfig, load_config, load_dotenv
+from src.context import ContextManager, estimate_tokens
 from src.llm_client import LLMResponse, MockLLMClient, OpenAICompatibleClient, TokenUsage
 from src.parser import RawToolCall, ToolCallRequest, parse_llm_response
-from src.session import SessionData
-from src.tools import ToolContext, ToolRegistry, ToolSpec, build_default_registry, validate_arguments
+from src.session import SessionData, SessionStore
+from src.tools import ToolContext, ToolExecutionResult, ToolRegistry, ToolSpec, build_default_registry, validate_arguments
 
 
 def _sse(payload: dict[str, Any] | str) -> bytes:
@@ -207,7 +210,7 @@ class MiniAgentTestCase(unittest.IsolatedAsyncioTestCase):
             _resp(calls=[_tc("d1", "long_doc", {})]), _resp("已读取长文档，核心包含上下文预算控制、长工具输出截断以及按完整交互组压缩历史对话摘要。"),
             _resp(calls=[_tc("c1", "calculator", {"expression": "(120 + 80) * 5"})]), _resp("计算结果是 1000，历史上下文已按完整交互组自动压缩摘要。"),
             _resp(calls=[_tc("w1", "get_weather", {"city": "广州"})]), _resp("广州今日 28°C，上下文依然完整且无孤立工具消息。"),
-        ], registry=reg, max_context_tokens=280, max_tool_output_chars=150)
+        ], registry=reg, max_context_tokens=730, max_tool_output_chars=150)  # 含 5 个工具 Schema 约 440 tokens + 原 280 预算
         r1 = await agent.run_turn("ctx", "请读取长文档并总结上下文截断与压缩核心设计")
         r2 = await agent.run_turn("ctx", "请帮我计算 (120 + 80) * 5 并解释为什么不能拆散工具调用组")
         r3 = await agent.run_turn("ctx", "再查一下广州天气并结合历史摘要给出出行建议")
@@ -311,6 +314,212 @@ class MiniAgentTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((ri.ok, ri.retry_count, counts["idem"]), (True, 1, 2))
         self.assertEqual((re_.ok, re_.error_type, re_.retry_count, counts["err"]), (False, "runtime_error", 0, 1))
         self.assertEqual((rt.ok, rt.error_type, rt.retry_count, counts["to"]), (False, "timeout", 0, 1))
+
+    # 12. .env inline '#' comments (unquoted stripped, quoted preserved) & retries=0
+    async def test_dotenv_inline_comments_and_zero_retries(self) -> None:
+        env_file = Path(self.td) / ".env"
+        env_file.write_text(
+            "\n".join([
+                "LLM_BASE_URL=https://api.example.com/v1 # inline note",
+                'LLM_MODEL="gpt-4o#custom" # trailing comment',
+                "LLM_API_KEY='sk-real#token' # single quoted",
+                "LLM_MAX_RETRIES=0 # disable llm retry",
+                "TOOL_MAX_RETRIES=0 # disable tool retry",
+                "LLM_RETRY_BASE_DELAY=0",
+                "AGENT_DATA_DIR=custom_data # dir note",
+            ]),
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            loaded = load_dotenv(env_file)
+            self.assertEqual(loaded["LLM_BASE_URL"], "https://api.example.com/v1")
+            self.assertEqual(loaded["LLM_MODEL"], "gpt-4o#custom")
+            self.assertEqual(loaded["LLM_API_KEY"], "sk-real#token")
+            cfg = load_config(dotenv_path=env_file)
+            self.assertEqual((cfg.llm_max_retries, cfg.tool_max_retries, cfg.llm_retry_base_delay), (0, 0, 0.0))
+            self.assertEqual(cfg.data_dir, Path("custom_data"))
+        with patch.dict(os.environ, {"LLM_API_KEY": "sk-ok", "LLM_TIMEOUT_SECONDS": "0"}, clear=True):
+            with self.assertRaises(ValueError):
+                load_config(dotenv_path=Path(self.td) / "missing.env")
+        with patch.dict(os.environ, {"LLM_API_KEY": "sk-ok", "LLM_MAX_RETRIES": "-1"}, clear=True):
+            with self.assertRaises(ValueError):
+                load_config(dotenv_path=Path(self.td) / "missing.env")
+
+    # 13. RemoteProtocolError pre-first-chunk retry & SSE {"error": ...} raises RuntimeError
+    async def test_openai_client_remote_protocol_retry_and_sse_error_chunk(self) -> None:
+        def _client(handler: Any) -> OpenAICompatibleClient:
+            c = OpenAICompatibleClient("https://mock.local/v1", "m", "k", max_retries=2, retry_base_delay=0.01, transport=httpx.MockTransport(handler))
+            self.addAsyncCleanup(c.aclose)
+            return c
+        delta = lambda d, fr=None: _sse({"choices": [{"delta": d, **({"finish_reason": fr} if fr else {})}]})
+
+        req1 = 0
+        async def h_proto_retry(req: httpx.Request) -> httpx.Response:
+            nonlocal req1
+            req1 += 1
+            if req1 == 1:
+                raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+            return httpx.Response(200, content=delta({"content": "协议重试成功"}, "stop") + _sse("[DONE]"), request=req)
+        r1 = await _client(h_proto_retry).stream_chat([{"role": "user", "content": "hi"}])
+        self.assertEqual((req1, r1.retry_count, r1.content), (2, 1, "协议重试成功"))
+
+        async def h_sse_dict_err(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=_sse({"error": {"message": "upstream overloaded"}}) + _sse("[DONE]"), request=req)
+        with self.assertRaisesRegex(RuntimeError, "LLM stream error: upstream overloaded"):
+            await _client(h_sse_dict_err).stream_chat([{"role": "user", "content": "hi"}])
+
+        async def h_sse_str_err(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=_sse({"error": "rate_limited"}) + _sse("[DONE]"), request=req)
+        with self.assertRaisesRegex(RuntimeError, "LLM stream error: rate_limited"):
+            await _client(h_sse_str_err).stream_chat([{"role": "user", "content": "hi"}])
+
+    # 14. Calculator overflow returns structured runtime_error with strict JSON (no Infinity/NaN)
+    async def test_calculator_overflow_structured_error_and_valid_json(self) -> None:
+        reg = build_default_registry(default_timeout_seconds=2.0, default_max_retries=0)
+        ctx = ToolContext(session=SessionData(session_id="math"))
+        for idx, expr in enumerate(("1e309", "-1e309", "1e200 * 1e200"), 1):
+            res = await reg.execute_one(ToolCallRequest(f"m{idx}", "calculator", {"expression": expr}, json.dumps({"expression": expr})), ctx)
+            self.assertEqual((res.ok, res.error_type), (False, "runtime_error"))
+            raw = res.to_tool_message_content()
+            self.assertNotIn("Infinity", raw)
+            parsed = json.loads(raw)
+            self.assertEqual((parsed["ok"], parsed["error_type"]), (False, "runtime_error"))
+        with self.assertRaises(ValueError):
+            ToolExecutionResult("x", "custom", {}, True, {"v": float("inf")}).to_tool_message_content()
+
+    # 15. <thought>-only and mixed output strip tags from stream, reply, and history while keeping trace.thought
+    async def test_thought_filtering_in_stream_reply_and_history(self) -> None:
+        agent, _ = self._make_agent(self.td, [
+            _resp("<thought>内部推理，不应对外泄露</thought>"),
+            _resp("<thought>先分析步骤</thought>这是最终回答。"),
+        ], chunk_size=4)
+        streamed1: list[str] = []
+        r1 = await agent.run_turn("th", "思考一下", on_chunk=streamed1.append)
+        self.assertEqual("".join(streamed1), "")
+        self.assertEqual(r1.reply, "（模型未返回有效内容）")
+        self.assertNotIn("<thought>", r1.reply)
+        self.assertEqual([e for e in r1.trace.events if e.step_type == "llm_call"][0].thought, "内部推理，不应对外泄露")
+        self.assertEqual(agent.session_store.load("th").messages[-1]["content"], "（模型未返回有效内容）")
+
+        streamed2: list[str] = []
+        r2 = await agent.run_turn("th", "再回答", on_chunk=streamed2.append)
+        self.assertEqual("".join(streamed2), "这是最终回答。")
+        self.assertEqual(r2.reply, "这是最终回答。")
+        self.assertEqual([e for e in r2.trace.events if e.step_type == "llm_call"][0].thought, "先分析步骤")
+
+    # 16. Round-1 LLM failure rollback restores both session.messages and session.summary after compression
+    async def test_round1_failure_rollback_restores_messages_and_summary(self) -> None:
+        agent, _ = self._make_agent(self.td, [RuntimeError("upstream 503")], max_context_tokens=560)
+        seeded = SessionData(
+            session_id="rb",
+            summary="旧的历史摘要",
+            messages=[
+                {"role": "user", "content": "第一轮长问题：" + "上下文内容" * 20},
+                {"role": "assistant", "content": "第一轮长回复：" + "响应细节" * 20},
+                {"role": "user", "content": "第二轮长问题：" + "上下文内容" * 20},
+                {"role": "assistant", "content": "第二轮长回复：" + "响应细节" * 20},
+            ],
+        )
+        orig_msgs = [dict(m) for m in seeded.messages]
+        agent.session_store.save(seeded)
+
+        resp = await agent.run_turn("rb", "第三轮触发压缩并在 Round 1 失败")
+        self.assertIn("调用大模型失败", resp.reply)
+        self.assertTrue(any(e.step_type == "context_compress" for e in resp.trace.events))
+        self.assertTrue(any(e.step_type == "error" for e in resp.trace.events))
+        reloaded = agent.session_store.load("rb")
+        self.assertEqual(reloaded.messages, orig_msgs)
+        self.assertEqual(reloaded.summary, "旧的历史摘要")
+
+    # 17. Corrupted session file recovers cleanly + summary: null handling
+    async def test_corrupt_session_recovery_and_null_summary(self) -> None:
+        store = SessionStore(Path(self.td) / "sessions")
+        store.sessions_dir.mkdir(parents=True, exist_ok=True)
+        bad_json = store._path("broken")
+        bad_json.write_text("{corrupt json", encoding="utf-8")
+        recovered = store.load("broken")
+        self.assertEqual((recovered.session_id, recovered.messages, recovered.summary, recovered.todos), ("broken", [], "", []))
+        self.assertFalse(bad_json.exists())
+        self.assertTrue(bad_json.with_name(f"{bad_json.name}.corrupt").is_file())
+
+        bad_utf8 = store._path("badutf8")
+        bad_utf8.write_bytes(b"\xff\xfe\x00\x01")
+        self.assertEqual(store.load("badutf8").messages, [])
+        self.assertTrue(bad_utf8.with_name(f"{bad_utf8.name}.corrupt").is_file())
+
+        null_path = store._path("nullsum")
+        null_path.write_text(json.dumps({"session_id": "nullsum", "summary": None, "messages": [], "todos": []}), encoding="utf-8")
+        loaded_null = store.load("nullsum")
+        self.assertEqual(loaded_null.summary, "")
+        self.assertEqual(store.list_sessions(), ["nullsum"])
+
+    # 18. Built-in todo complete and delete actions
+    async def test_todo_complete_and_delete_actions(self) -> None:
+        reg = build_default_registry(default_timeout_seconds=2.0, default_max_retries=0)
+        session = SessionData(session_id="td")
+        ctx = ToolContext(session=session)
+        call = lambda cid, args: reg.execute_one(ToolCallRequest(cid, "todo", args, json.dumps(args, ensure_ascii=False)), ctx)
+        r_a1 = await call("1", {"action": "add", "item": "写测试"})
+        r_a2 = await call("2", {"action": "add", "item": "发版本"})
+        r_cmp = await call("3", {"action": "complete", "todo_id": r_a1.output["todo"]["id"]})
+        r_del = await call("4", {"action": "delete", "todo_id": r_a2.output["todo"]["id"]})
+        r_lst = await call("5", {"action": "list"})
+        r_miss = await call("6", {"action": "delete", "todo_id": 99})
+        self.assertTrue(r_cmp.ok and r_cmp.output["todo"]["done"] is True)
+        self.assertTrue(r_del.ok and r_del.output["deleted"]["item"] == "发版本" and r_del.output["total"] == 1)
+        self.assertEqual((r_lst.output["total"], r_lst.output["pending"], r_lst.output["todos"][0]["done"]), (1, 0, True))
+        self.assertEqual((r_miss.ok, r_miss.error_type), (False, "runtime_error"))
+
+    # 19. ContextManager accounts for tools schema tokens and trims single-group overflow safely
+    async def test_context_tools_schema_budget_and_single_group_overflow(self) -> None:
+        tools_schema = build_default_registry().to_openai_tools()
+        s_basic = SessionData(session_id="cm", messages=[{"role": "user", "content": "你好"}])
+        cm_big = ContextManager(max_context_tokens=2000)
+        without_tools = cm_big.build_messages(system_prompt="sys", session=s_basic)
+        with_tools = cm_big.build_messages(system_prompt="sys", session=s_basic, tools=tools_schema)
+        expected_delta = estimate_tokens(json.dumps(tools_schema, ensure_ascii=False, default=str))
+        self.assertEqual(with_tools.estimated_tokens - without_tools.estimated_tokens, expected_delta)
+
+        s_over = SessionData(
+            session_id="cm_over",
+            summary="- 问:旧问题 | 答:旧回答",
+            messages=[
+                {"role": "user", "content": "读取长报告"},
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "search", "arguments": '{"query":"agent"}'}}]},
+                {"role": "tool", "tool_call_id": "tc1", "name": "search", "content": json.dumps({"ok": True, "result": "关键头部信息：" + "长内容" * 200}, ensure_ascii=False)},
+            ],
+        )
+        cm_tight = ContextManager(max_context_tokens=150)
+        res = cm_tight.build_messages(system_prompt="sys", session=s_over)
+        self.assertTrue(res.compressed)
+        self.assertEqual(res.evicted_groups, 0)
+        self.assertFalse(any("[历史对话摘要]" in str(m.get("content", "")) for m in res.messages))
+        self.assertEqual(s_over.summary, "- 问:旧问题 | 答:旧回答")
+        self.assertEqual(self._assert_no_orphan_tools(res.messages), 1)
+        tool_content = [m["content"] for m in res.messages if m.get("role") == "tool"][0]
+        self.assertIn("[已压缩截断]", tool_content)
+        self.assertIn("关键头部信息", tool_content)
+        self.assertLessEqual(res.estimated_tokens, 150)
+
+    # 20. MockLLMClient extracts unknown cities to hit get_weather error path and falls back to 北京 when unspecified
+    async def test_mock_llm_unknown_city_and_fallback(self) -> None:
+        cfg = AgentConfig(data_dir=Path(self.td) / "data", tool_timeout_seconds=2.0)
+        agent = build_agent(cfg, use_mock=True)
+        self.addAsyncCleanup(agent.aclose)
+
+        r_cd = await agent.run_turn("mock_city", "查一下成都天气")
+        t_cd = r_cd.trace.tool_calls()[0]
+        self.assertEqual((t_cd.tool_name, t_cd.arguments, t_cd.status), ("get_weather", {"city": "成都"}, "runtime_error"))
+        self.assertIn("成都", r_cd.reply)
+
+        r_tk = await agent.run_turn("mock_city", "东京天气怎么样")
+        t_tk = r_tk.trace.tool_calls()[0]
+        self.assertEqual((t_tk.tool_name, t_tk.arguments, t_tk.status), ("get_weather", {"city": "东京"}, "runtime_error"))
+
+        r_def = await agent.run_turn("mock_city", "今天天气怎么样")
+        t_def = r_def.trace.tool_calls()[0]
+        self.assertEqual((t_def.tool_name, t_def.arguments, t_def.status), ("get_weather", {"city": "北京"}, "ok"))
+        self.assertIn("北京", r_def.reply)
 
 
 if __name__ == "__main__":

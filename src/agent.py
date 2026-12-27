@@ -30,6 +30,68 @@ async def _emit(on_chunk: ChunkCallback | None, text: str) -> None:
             await res
 
 
+class _ThoughtStreamFilter:
+    """Strip <thought>...</thought> blocks from streamed chunks (handles split tags)."""
+
+    _OPEN = "<thought>"
+    _CLOSE = "</thought>"
+
+    def __init__(self) -> None:
+        self._in_thought = False
+        self._buf = ""
+        self.emitted = False
+        self.ends_with_newline = False
+
+    @staticmethod
+    def _partial_tag_len(lower_text: str, tag: str) -> int:
+        for n in range(min(len(tag) - 1, len(lower_text)), 0, -1):
+            if lower_text.endswith(tag[:n]):
+                return n
+        return 0
+
+    def feed(self, chunk: str) -> str:
+        self._buf += chunk
+        out: list[str] = []
+        while self._buf:
+            low = self._buf.lower()
+            if self._in_thought:
+                end = low.find(self._CLOSE)
+                if end != -1:
+                    self._buf = self._buf[end + len(self._CLOSE) :]
+                    self._in_thought = False
+                    continue
+                keep = self._partial_tag_len(low, self._CLOSE)
+                self._buf = self._buf[len(self._buf) - keep :] if keep else ""
+                break
+            start = low.find(self._OPEN)
+            if start != -1:
+                if start > 0:
+                    out.append(self._buf[:start])
+                self._buf = self._buf[start + len(self._OPEN) :]
+                self._in_thought = True
+                continue
+            keep = self._partial_tag_len(low, self._OPEN)
+            emit_end = len(self._buf) - keep
+            if emit_end > 0:
+                out.append(self._buf[:emit_end])
+                self._buf = self._buf[emit_end:]
+            break
+        piece = "".join(out)
+        if piece:
+            self.emitted = True
+            self.ends_with_newline = piece.endswith("\n")
+        return piece
+
+    def flush(self) -> str:
+        if self._in_thought or not self._buf:
+            self._buf = ""
+            return ""
+        piece, self._buf = self._buf, ""
+        self.emitted = True
+        self.ends_with_newline = piece.endswith("\n")
+        return piece
+
+
 @dataclass(slots=True)
 class AgentResponse:
     session_id: str
@@ -78,7 +140,8 @@ class MiniAgent:
         trace = TurnTrace(trace_id=trace_id, session_id=session_id, user_message=user_message)
 
         session = self.session_store.load(session_id)
-        initial_len = len(session.messages)
+        prev_messages = [dict(m) for m in session.messages]
+        prev_summary = session.summary
         session.messages.append({"role": "user", "content": user_message})
         tools_schema = self.tool_registry.to_openai_tools()
 
@@ -86,6 +149,7 @@ class MiniAgent:
             ctx = self.context_manager.build_messages(
                 system_prompt=self.config.system_prompt,
                 session=session,
+                tools=tools_schema,
             )
             if ctx.compressed:
                 self._record(trace, TraceEvent(
@@ -94,16 +158,25 @@ class MiniAgent:
                     metadata={"evicted_groups": ctx.evicted_groups, "estimated_tokens": ctx.estimated_tokens},
                 ))
 
+            thought_filter = _ThoughtStreamFilter()
+            async def _filtered_chunk(piece: str) -> None:
+                if visible := thought_filter.feed(piece):
+                    await _emit(on_chunk, visible)
+            stream_cb = _filtered_chunk if on_chunk else None
+
             try:
-                llm_resp = await self.llm_client.stream_chat(ctx.messages, tools=tools_schema, on_chunk=on_chunk)
+                llm_resp = await self.llm_client.stream_chat(ctx.messages, tools=tools_schema, on_chunk=stream_cb)
+                if on_chunk and (tail := thought_filter.flush()):
+                    await _emit(on_chunk, tail)
             except Exception as exc:
                 self._record(trace, TraceEvent(
                     trace_id=trace_id, session_id=session_id, round=round_idx,
                     step_type="error", timestamp=_utc_now(), status="exception", error=f"LLM call failed: {exc}",
                 ))
-                # Roll back unanswered user message if round 1 failed before any tool executed.
-                if round_idx == 1 and len(session.messages) == initial_len + 1:
-                    session.messages.pop()
+                # Roll back unanswered user message and any in-place compression if round 1 failed.
+                if round_idx == 1:
+                    session.messages = prev_messages
+                    session.summary = prev_summary
                 else:
                     self.session_store.save(session)
                 trace.total_duration_ms = round((time.perf_counter() - t0) * 1000, 2)
@@ -126,7 +199,7 @@ class MiniAgent:
             ))
 
             if not parsed.tool_calls:
-                reply = parsed.final_answer or llm_resp.content.strip() or "（模型未返回有效内容）"
+                reply = (parsed.final_answer or "").strip() or "（模型未返回有效内容）"
                 session.messages.append({"role": "assistant", "content": reply})
                 self.session_store.save(session)
                 trace.total_duration_ms = round((time.perf_counter() - t0) * 1000, 2)
@@ -138,7 +211,7 @@ class MiniAgent:
                 return AgentResponse(session_id, reply, trace, round_idx)
 
             # Separate streamed preamble from next round's reply so terminal output never glues.
-            if on_chunk and llm_resp.content and not llm_resp.content.endswith("\n"):
+            if on_chunk and thought_filter.emitted and not thought_filter.ends_with_newline:
                 await _emit(on_chunk, "\n")
 
             # Keep content=None so intermediate reasoning stays in trace rather than bloating context.

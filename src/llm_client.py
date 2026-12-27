@@ -20,8 +20,23 @@ from src.context import estimate_messages_tokens, estimate_tokens
 from src.parser import RawToolCall
 
 ChunkCallback = Callable[[str], None] | Callable[[str], Awaitable[None]]
-_CITIES = ("北京", "上海", "广州", "深圳", "厦门", "杭州", "火星")
+_KNOWN_CITIES = ("北京", "上海", "广州", "深圳", "厦门", "杭州")
+_NON_CITY_WORDS = frozenset({"这边", "这里", "那里", "那儿", "这儿", "当地", "本地", "外面", "全国", "未来", "天气", "一下", "城市"})
+_CITY_TRAIL_RE = re.compile(r"(?:今天|今日|明天|明日|后天|现在|目前|当前|最近|本周|这周|实时|的)+$")
+_CITY_LEAD_RE = re.compile(r"^(?:请问|请|帮我|帮忙|麻烦|我想知道|想知道|我想|我要|告诉我|想|先|再|顺便|同时|还有|以及|并且|并|查询|查一下|查一查|查查|查|看一下|看一看|看看|看|问一下|问问|问|了解|搜索|获取|一下|下|今天|今日|明天|明日|后天|现在|目前|当前|最近|本周|这周|关于|的)+")
+_CITY_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,8}|[A-Za-z][A-Za-z\s-]{1,20}")
 _MATH_RE = re.compile(r"(?:\(\s*)*\d+(?:\.\d+)?(?:\s*\))*(?:\s*[\+\-\*\/]\s*(?:\(\s*)*\d+(?:\.\d+)?(?:\s*\))*)+")
+
+
+def _extract_city(text: str) -> str:
+    if known := next((c for c in _KNOWN_CITIES if c in text), None):
+        return known
+    if "天气" in text:
+        seg = re.split(r"[，,。？！?!；;：:、]", text.split("天气", 1)[0])[-1].strip()
+        seg = _CITY_LEAD_RE.sub("", _CITY_TRAIL_RE.sub("", seg).strip()).strip(" 「」『』\"'")
+        if seg and seg not in _NON_CITY_WORDS and _CITY_TOKEN_RE.fullmatch(seg):
+            return seg
+    return "北京"
 
 
 @dataclass(slots=True)
@@ -117,6 +132,9 @@ class OpenAICompatibleClient(BaseLLMClient):
                             continue
                         if not isinstance(chunk, dict):
                             continue
+                        if isinstance(err := chunk.get("error"), (dict, str)) and err:
+                            msg = err.get("message") or json.dumps(err, ensure_ascii=False) if isinstance(err, dict) else err
+                            raise RuntimeError(f"LLM stream error: {msg}")
                         if isinstance(raw_u := chunk.get("usage"), dict):
                             pt, ct = int(raw_u.get("prompt_tokens") or 0), int(raw_u.get("completion_tokens") or 0)
                             if tt := int(raw_u.get("total_tokens") or (pt + ct)):
@@ -132,7 +150,7 @@ class OpenAICompatibleClient(BaseLLMClient):
                                 emitted_any_chunk = True
                                 await _emit_chunk(on_chunk, c)
                             self._merge_tool_deltas(tc_acc, delta.get("tool_calls"))
-            except (httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError) as exc:
+            except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
                 retryable = not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code == 429 or exc.response.status_code >= 500
                 # Never retry once any chunk is emitted to prevent duplicating streamed output.
                 if retryable and not emitted_any_chunk and attempt < self.max_retries:
@@ -168,6 +186,31 @@ class MockLLMClient(BaseLLMClient):
         if data.get("ok") is False:
             return False, f"- {name} 失败（{data.get('error_type') or 'error'}）：{data.get('error') or data.get('error_message') or '未知错误'}"
         out = data.get("result", data.get("output", data))
+        if isinstance(out, dict):
+            if name == "get_weather" and "city" in out:
+                return True, f"- {out['city']}{out.get('date', '')}天气：{out.get('condition', '')}，{out.get('temperature_c', '')}°C；{out.get('advice', '')}"
+            if name == "calculator" and "result" in out:
+                return True, f"- 计算结果：{out.get('expression', '')} = {out['result']}"
+            if name == "search" and "hits" in out:
+                hits = out.get("hits") or []
+                if not hits:
+                    return True, f"- 检索「{out.get('query', '')}」未找到相关资料。"
+                brief = "；".join(f"《{h.get('title', '')}》{str(h.get('content', ''))[:50]}" for h in hits[:2])
+                return True, f"- 检索「{out.get('query', '')}」命中 {len(hits)} 条：{brief}"
+            if name == "todo" and "action" in out:
+                act = out["action"]
+                if act == "add" and isinstance(t := out.get("todo"), dict):
+                    return True, f"- 已添加待办 #{t.get('id')}：{t.get('item')}（共 {out.get('total', 0)} 项）"
+                if act == "complete" and isinstance(t := out.get("todo"), dict):
+                    return True, f"- 已完成待办 #{t.get('id')}：{t.get('item')}"
+                if act == "delete" and isinstance(t := out.get("deleted"), dict):
+                    return True, f"- 已删除待办 #{t.get('id')}：{t.get('item')}（剩余 {out.get('total', 0)} 项）"
+                if act == "list":
+                    todos = out.get("todos") or []
+                    if not todos:
+                        return True, "- 当前暂无待办事项。"
+                    items = "；".join(f"#{t.get('id')} [{'x' if t.get('done') else ' '}] {t.get('item')}" for t in todos[:5])
+                    return True, f"- 待办共 {out.get('total', len(todos))} 项（未完成 {out.get('pending', 0)}）：{items}"
         return True, f"- {name}：{json.dumps(out, ensure_ascii=False) if isinstance(out, (dict, list)) else out}"
 
     async def stream_chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, on_chunk: ChunkCallback | None = None) -> LLMResponse:
@@ -205,9 +248,9 @@ class MockLLMClient(BaseLLMClient):
         text, prior = (users[-1] if users else ""), users[:-1]
         if prior and any(k in text for k in ("总结", "刚才", "之前", "回顾")):
             return LLMResponse(f"结合此前对话 {'、'.join(f'「{u[:24]}」' for u in prior[-3:])}，针对「{text}」：以上是前面已处理的核心上下文。", reasoning_content="多轮回顾，直接回复。", finish_reason="stop")
-        city = next((c for c in _CITIES if c in text), "北京")
+        city = _extract_city(text)
         has_w, has_t = "天气" in text, any(k in text.lower() for k in ("待办", "记一下", "todo"))
-        item = re.sub(r"(?:加入|添加到|记入)待办$", "", re.sub(r".*?(?:把|记一下|待办|todo)\s*[:：]?\s*", "", text, flags=re.I)).strip(" ，,。.") or text or "跟进待办"
+        item = re.sub(r".*?(?:把|记一下|待办|todo)\s*[:：]?\s*", "", re.sub(r"(?:加入|添加到|记入)待办$", "", text), count=1, flags=re.I).strip(" ，,。.「」\"'") or text or "跟进待办"
         if has_w and has_t:
             return LLMResponse("", [self._call("get_weather", {"city": city}), self._call("todo", {"action": "add", "item": item})], f"并行查询{city}天气并新增待办。", finish_reason="tool_calls")
         if any(k in text for k in ("报错", "错误", "故障")):
@@ -220,7 +263,8 @@ class MockLLMClient(BaseLLMClient):
             q = re.sub(r"^(?:请|帮我)*(?:搜索|查资料|检索|查询|查一下)\s*[:：]?\s*", "", text).strip(" ，,。.?？") or text
             return LLMResponse("", [self._call("search", {"query": q})], f"检索资料：{q}", finish_reason="tool_calls")
         if has_t or "周报" in text:
-            args = {"action": "list"} if any(k in text for k in ("列出", "查看", "有哪些")) else ({"action": "complete", "todo_id": max(1, int(m.group(0))) if (m := re.search(r"\d+", text)) else 1} if "完成" in text else {"action": "add", "item": item})
+            tid = max(1, int(m.group(0))) if (m := re.search(r"\d+", text)) else 1
+            args = {"action": "list"} if any(k in text for k in ("列出", "查看", "有哪些")) else ({"action": "complete", "todo_id": tid} if "完成" in text else ({"action": "delete", "todo_id": tid} if "删除" in text else {"action": "add", "item": item}))
             return LLMResponse("", [self._call("todo", args)], f"操作待办：{args}", finish_reason="tool_calls")
         reply = f"收到！结合前文「{prior[-1][:24]}」，关于「{text}」我已记住上下文，欢迎继续追问或调用工具。" if prior else "你好！当前为离线 Mock 模式，可测试天气、计算、搜索、待办或输入“测试错误”体验自动恢复。"
         return LLMResponse(reply, reasoning_content="无需调用工具，直接回复。", finish_reason="stop")

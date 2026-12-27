@@ -1,6 +1,6 @@
 # mini-agent
 
-一个零 Agent 框架依赖的极简、生产导向 AI Agent Runtime（Python 3.11+，运行时第三方依赖仅 `httpx`）。核心代码约 1,280 行（`main.py` + `src/`）+ 离线测试约 320 行，合计约 1,600 行，25 分钟即可通读全链路；从零实现多轮工具循环、流式 SSE 解析、并发工具调度、原子上下文压缩、会话持久化与 JSONL 全链路 Trace。
+一个零 Agent 框架依赖的极简、生产导向 AI Agent Runtime（Python 3.11+，运行时第三方依赖仅 `httpx`）。核心运行代码极简精炼（`main.py` + `src/` 约 1,490 行）+ 20 项离线单测，25 分钟即可通读全链路；从零实现多轮工具循环、流式 SSE 解析、并发工具调度、原子上下文压缩、会话持久化与 JSONL 全链路 Trace。
 
 > **交付导航**：正文第 1–4 节为第一部分极简 Agent Runtime 实现；第二部分架构设计（单选第 8 题）见 [docs/architecture_design.md](docs/architecture_design.md)，人机协作与排障记录见 [docs/ai_prompt_log.md](docs/ai_prompt_log.md)。
 
@@ -44,10 +44,12 @@ cp .env.example .env
 编辑 `.env` 后运行 `python main.py --session work --trace`：
 
 ```dotenv
-LLM_BASE_URL=https://api.openai.com/v1       # 或本地 http://127.0.0.1:11434/v1
-LLM_MODEL=gpt-4o-mini                        # 如 deepseek-chat / qwen2.5:14b
-LLM_API_KEY=your-api-key-here                # 本地无鉴权端点可填 local-dev-token
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_MODEL=gpt-4o-mini
+LLM_API_KEY=your-api-key-here
 ```
+
+> 本地 OpenAI 兼容端点示例：`LLM_BASE_URL=http://127.0.0.1:11434/v1`、`LLM_MODEL=qwen2.5:14b`（或 `deepseek-chat`），本地无鉴权端点 `LLM_API_KEY` 可填 `local-dev-token`。`src/config.py` 已支持将重试次数设为 `0`，并自动剥离未加引号的行内 `#` 注释。
 
 **环境变量**（Shell 导出值优先于 `.env`）与 **CLI 斜杠命令**：
 
@@ -55,9 +57,9 @@ LLM_API_KEY=your-api-key-here                # 本地无鉴权端点可填 local
 | --- | --- | --- | --- | --- |
 | `LLM_BASE_URL` / `LLM_MODEL` | OpenAI / `gpt-4o-mini` | 兼容 API 基地址与模型名 | `/session [id]` | 切换/创建会话或查看当前会话 |
 | `LLM_API_KEY` | *(真实模式必填)* | Bearer 密钥（`--mock` 可省略） | `/sessions` | 列出所有已持久化会话 ID |
-| `LLM_TIMEOUT_SECONDS` / `LLM_MAX_RETRIES` | `30` / `2` | LLM 超时（秒）与首包前重试 | `/todos` | 查看当前会话隔离的待办列表 |
+| `LLM_TIMEOUT_SECONDS` / `LLM_MAX_RETRIES` | `30` / `2` | LLM 超时（秒）与首包前重试（支持 `0`） | `/todos` | 查看当前会话隔离的待办列表 |
 | `LLM_RETRY_BASE_DELAY` | `0.5` | LLM 指数退避基础延迟（秒） | `/trace [on\|off]` | 切换详尽 Trace / 精简摘要 |
-| `TOOL_TIMEOUT_SECONDS` / `TOOL_MAX_RETRIES` | `5` / `1` | 工具超时与幂等重试（非幂等恒 0） | `/reset` | 清空当前会话历史、摘要与待办 |
+| `TOOL_TIMEOUT_SECONDS` / `TOOL_MAX_RETRIES` | `5` / `1` | 工具超时与幂等重试（支持 `0`，非幂等恒 `0`） | `/reset` | 清空当前会话历史、摘要与待办 |
 | `MAX_ROUNDS` / `MAX_CONTEXT_TOKENS` | `8` / `4000` | 最大循环轮次 / Token 预算上限 | `/help` | 显示命令帮助 |
 | `MAX_TOOL_OUTPUT_CHARS` / `AGENT_DATA_DIR` | `1500` / `data` | 工具输出截断上限 / 落盘根目录 | `/quit` `/exit` | 优雅关闭连接池并退出 |
 
@@ -128,45 +130,43 @@ flowchart TD
 4. **Context 治理（进 Context vs 仅留 Trace、原子组淘汰与确定性摘要）**：
    - **信息分层**：Static System Prompt + Tools Schema、`[历史对话摘要]`、`user`/`assistant` 最终回复、`assistant(tool_calls, content=None)` 及截断后（默认 `1500` 字）的 `role="tool"` 进入 LLM Context；中间思考（`reasoning_content`/`<thought>`/过渡语）、耗时、Token 账单、重试次数与截断标记**仅写入 Trace**，避免挤占上下文窗口。
    - **原子交互组与规则摘要**：按 `user` 切分完整原子组 `[user, assistant(tool_calls), tool..., assistant]`，超预算时从最旧整组淘汰（恒保留当前组），绝不拆散工具调用对引发 400。被淘汰组由 `src/context.py` 的确定性规则函数 `_summarize_group()` 提取 `问:... | 工具:... | 答:...` 单行摘要并滚动写入 `session.summary`（上限 `800` 字），**不额外调用 LLM**——零额外延迟与费用、不会触发递归循环、100% 离线可复现，契合“基础压缩”边界；生产可演进为回合结束后的异步 LLM 摘要任务。
-5. **`search` 解耦与持久化生产演进**：`search` 保持纯内存静态 Mock 以保证零外部依赖离线评测，生产直接替换注册 handler 即可切换为真实搜索 API 或向量 RAG；本地存储通过路径安全清洗 + `tmp + fsync + os.replace` 防损坏，线上多副本可无侵入演进为 **Redis**（热会话缓存 + `SET NX PX` 分布式锁 + 幂等去重键）+ **PostgreSQL/MySQL**（冷会话与结构化待办）+ **Kafka / ClickHouse**（异步 Trace 流与延迟/成本归因）。
+5. **持久化可靠性与工具存储解耦**：`SessionStore` 对 `session_id` 做路径安全清洗与 SHA-1 防碰撞处理，读取时对损坏 JSON 文件执行安全兜底避免崩溃，写入采用 `tmp + fsync + os.replace` 原子替换以防半写破坏会话状态；`search` 以纯内存静态 Mock 满足零外部依赖离线评测，其工具契约与核心编排解耦，按需替换注册 handler 或底层存储接口即可平滑对接真实搜索服务与数据库，无需改动主循环。
 
 ---
 
 ## 3. Memory 的召回时机与放置方式说明
 
-本最小 Runtime 刻意不在代码中引入过度工程的向量库或独立记忆存储模块，以保持核心执行链路极简可读；下面从架构设计角度系统说明跨会话 Memory 的工程方案：
+### 3.1 本项目的实际记忆与上下文机制（Session Working Memory）
 
-### 3.1 Working Context vs Long-Term Memory 边界
+本仓库聚焦可落地的单会话工作记忆（`SessionStore` + `ContextManager`），不引入未要求的外部向量库，实际运行链路如下：
 
-- **Working Context（会话内工作上下文）**：当前 `session_id` 内的对话历史、滚动摘要与会话隔离待办，由 `SessionStore` + `ContextManager` 管理，生命周期绑定单会话且严格隔离。
-- **Long-Term Memory（跨会话长期记忆）**：按 `user_id` 隔离的用户长期偏好、身份约束与跨会话事实（如“回答偏好简洁要点”“常驻广州”），生命周期跨越多个会话，需独立治理写入质量与召回噪声。
+1. **何时加载（召回时机）**：每回合 `MiniAgent.run_turn` 开始时，由 `SessionStore.load()` 从 `data/sessions/{safe_id}.json` 加载当前 `session_id` 的历史 `messages`、`summary` 与 `todos`（损坏文件安全兜底），不同窗口完全隔离、进程重启后自动续聊。
+2. **放置顺序与位置**：`ContextManager.build_messages()` 严格按固定顺序拼入 `messages`，保持最前端系统前缀静态不可变以利 KV Cache 复用：
+   ```text
+   [1] system : Static System Prompt (+ Tools Schema)  # 跨轮次、跨会话静态不可变前缀
+   [2] system : [历史对话摘要]                          # session.summary 非空时注入，常规轮次稳定
+   [3] history: 近期完整原子交互组（含当前 user 输入）    # 顺序追加 user / assistant(tool_calls) / tool / assistant
+   ```
+3. **存与不存的边界**：`user` / `assistant` 最终回复、`assistant(tool_calls, content=None)` 及截断后 `role="tool"` 存入会话历史；思考过程（`reasoning_content` / `<thought>`）、过渡语与耗时/Token 统计**仅进 Trace**，不回灌上下文窗口。
+4. **超限压缩**：将工具 Schema Token 一并计入 `max_context_tokens` 预算；超限时按 `user` 边界整组淘汰最旧交互组并滚动生成确定性单行摘要（`session.summary` 上限 `800` 字），绝不拆散 `assistant(tool_calls)` 与 `role="tool"` 配对；若仅剩当前单组仍超预算，则保留配对完整并逐步压缩旧工具结果长度。
 
-### 3.2 召回时机与写入/覆盖/衰减闭环
+### 3.2 扩展设计：跨会话 Long-Term Memory（召回时机与放置权衡）
+
+若需进一步扩展按 `user_id` 跨会话沉淀用户偏好与事实，推荐按以下权衡设计召回时机与 Prompt 放置方式：
+
+**召回时机对比**（生产推荐 **Hybrid**：Turn-Start 仅注入极短高置信核心偏好以稳前缀，海量历史事实由 `search_memory` 按需检索；写入侧回合后异步抽取，通过 Upsert/Supersede 覆盖过时事实并结合时间衰减防膨胀）：
 
 | 召回策略 | 工作方式 | 优势 | 劣势与适用边界 |
 | --- | --- | --- | --- |
-| **Turn-Start 被动召回** | 每轮用户输入前按当前 query 召回 Top-K，并在本回合 Round 1..N 保持冻结 | 零额外 LLM 轮次、TTFT 低、行为确定；**同回合多轮工具循环前缀不变，持续命中 KV Cache** | 记忆库庞大或用户表述高度省略时，易出现无关噪声或漏召回 |
-| **Tool-Driven 主动召回** | 将检索封装为 `search_memory(query)` 工具，由模型自主决定何时查、如何改写查询词 | 支持上下文改写与按需加载，适合数百至数千条以上大规模记忆，Prompt 噪声低 | 每次召回多 1 轮 LLM 推理延迟与 Token 成本，依赖模型主动调用遵循率 |
+| **Turn-Start 被动召回** | 每轮用户输入前召回 Top-K，本回合 Round 1..N 保持冻结 | 零额外 LLM 轮次、TTFT 低、行为确定；**同回合多轮工具循环前缀不变，持续命中 KV Cache** | 记忆库庞大或用户表述高度省略时，易出现无关噪声或漏召回 |
+| **Tool-Driven 主动召回** | 封装 `search_memory(query)` 工具，由模型自主决定何时查、如何改写查询词 | 支持上下文改写与按需加载，适合大规模记忆，Prompt 噪声低 | 每次召回多 1 轮推理延迟与 Token 成本，依赖模型主动调用遵循率 |
 
-**生产推荐（Hybrid + 生命周期闭环）**：Turn-Start 仅注入极短、高置信度的用户核心偏好/强约束（稳前缀、低噪声），海量历史事实交由 `search_memory` 按需检索；写入侧在回合结束后运行异步 Memory Extractor 抽取长期有效事实，通过 **Upsert / Supersede 冲突覆盖**替换过时偏好（如常驻城市变更），并结合**时间衰减 + 访问频次 + 容量上限**定期归档冷记忆，防止记忆库无限膨胀污染召回。
-
-### 3.3 Prompt 放置方式与 KV Cache 权衡
-
-多轮 Tool-Calling Agent 推荐的四段式组装顺序：
-
-```text
-[1] system : Static System Prompt (+ Tools Schema)  # 跨请求/跨会话不可变前缀，最大化 KV Cache 命中
-[2] system : <memory> ... </memory>                 # Turn-Start 一次性召回，本回合 Round 1..N 冻结不变
-[3] system : [历史对话摘要]                          # 仅在原子组淘汰时更新，常规轮次稳定
-[4] history: user / assistant(tool_calls) / tool... # 顺序追加的近期完整原子交互组
-```
-
-同时在 `<memory>` 块中声明降级约束：**“仅供参考，若与当前轮次明确要求冲突，以当前轮次为准”**，避免陈旧记忆覆盖即时指令。
+**放置位置与 KV Cache 权衡**（推荐插在静态 System 之后、历史之前，并在 `<memory>` 块声明“仅供参考，若与当前轮次明确要求冲突，以当前轮次为准”）：
 
 | 放置位置 | KV Cache 前缀命中率 | 注意力与指令遵循度 | 工程取舍结论 |
 | --- | --- | --- | --- |
 | **置于 System 头部** | **最差**：召回变动即击穿静态 System + Tools + 历史整段缓存 | 高（位于最前端） | **不推荐**：高并发与多轮工具循环下 TTFT 与输入成本显著恶化 |
-| **静态 System 之后、历史之前** | **均衡最优**：① 静态 System+Tools 跨会话 100% 共享；② Turn-Start 冻结使同回合多轮调用持续命中前缀缓存 | 较高（独立 `system` 角色 + XML 边界清晰） | **多轮 Tool-Calling Agent 推荐默认方案**，兼顾缓存收益与遵循度 |
+| **静态 System 之后、历史之前** | **均衡最优**：① 静态 System+Tools 跨会话共享；② Turn-Start 冻结使同回合多轮调用持续命中前缀缓存 | 较高（独立 `system` 角色 + XML 边界清晰） | **多轮 Tool-Calling Agent 推荐默认方案**，兼顾缓存收益与遵循度 |
 | **紧贴最新 `user` 消息之前** | **较差**：插在历史末尾会打断已有历史对话的 KV Cache 延续（仅保留前段缓存） | **最高**：借助近因效应（Recency Bias）对抗超长上下文 Lost-in-the-Middle | 仅适合超长对话且强记忆遵循优先于缓存复用的场景 |
 
 ---
