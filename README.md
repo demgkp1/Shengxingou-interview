@@ -1,6 +1,6 @@
 # mini-agent
 
-一个零 Agent 框架依赖的极简、生产导向 AI Agent Runtime（Python 3.11+，运行时第三方依赖仅 `httpx`）。核心运行代码极简精炼（`main.py` + `src/` 约 1,490 行）+ 20 项离线单测，25 分钟即可通读全链路；从零实现多轮工具循环、流式 SSE 解析、并发工具调度、原子上下文压缩、会话持久化与 JSONL 全链路 Trace。
+一个零 Agent 框架依赖的极简、生产导向 AI Agent Runtime（Python 3.11+，运行时第三方依赖仅 `httpx`）。核心运行代码极简精炼（`main.py` + `src/` 约 1,530 行）+ 24 项离线单测，25 分钟即可通读全链路；从零实现多轮工具循环、流式 SSE 解析、并发工具调度、原子上下文压缩、会话持久化与 JSONL 全链路 Trace。
 
 > **交付导航**：正文第 1–4 节为第一部分极简 Agent Runtime 实现；第二部分架构设计（单选第 8 题）见 [docs/architecture_design.md](docs/architecture_design.md)，人机协作与排障记录见 [docs/ai_prompt_log.md](docs/ai_prompt_log.md)。
 
@@ -49,7 +49,7 @@ LLM_MODEL=gpt-4o-mini
 LLM_API_KEY=your-api-key-here
 ```
 
-> 本地 OpenAI 兼容端点示例：`LLM_BASE_URL=http://127.0.0.1:11434/v1`、`LLM_MODEL=qwen2.5:14b`（或 `deepseek-chat`），本地无鉴权端点 `LLM_API_KEY` 可填 `local-dev-token`。`src/config.py` 已支持将重试次数设为 `0`，并自动剥离未加引号的行内 `#` 注释。
+> 本地 OpenAI 兼容端点示例：`LLM_BASE_URL=http://127.0.0.1:11434/v1`、`LLM_MODEL=qwen2.5:14b`（或 `deepseek-chat`），本地无鉴权端点 `LLM_API_KEY` 可填 `local-dev-token`。`src/config.py` 已支持将重试次数与退避延迟设为 `0`，并自动剥离未加引号的行内 `#` 注释。
 
 **环境变量**（Shell 导出值优先于 `.env`）与 **CLI 斜杠命令**：
 
@@ -58,7 +58,7 @@ LLM_API_KEY=your-api-key-here
 | `LLM_BASE_URL` / `LLM_MODEL` | OpenAI / `gpt-4o-mini` | 兼容 API 基地址与模型名 | `/session [id]` | 切换/创建会话或查看当前会话 |
 | `LLM_API_KEY` | *(真实模式必填)* | Bearer 密钥（`--mock` 可省略） | `/sessions` | 列出所有已持久化会话 ID |
 | `LLM_TIMEOUT_SECONDS` / `LLM_MAX_RETRIES` | `30` / `2` | LLM 超时（秒）与首包前重试（支持 `0`） | `/todos` | 查看当前会话隔离的待办列表 |
-| `LLM_RETRY_BASE_DELAY` | `0.5` | LLM 指数退避基础延迟（秒） | `/trace [on\|off]` | 切换详尽 Trace / 精简摘要 |
+| `LLM_RETRY_BASE_DELAY` | `0.5` | LLM 指数退避基础延迟（秒，支持 `0`） | `/trace [on\|off]` | 切换详尽 Trace / 精简摘要 |
 | `TOOL_TIMEOUT_SECONDS` / `TOOL_MAX_RETRIES` | `5` / `1` | 工具超时与幂等重试（支持 `0`，非幂等恒 `0`） | `/reset` | 清空当前会话历史、摘要与待办 |
 | `MAX_ROUNDS` / `MAX_CONTEXT_TOKENS` | `8` / `4000` | 最大循环轮次 / Token 预算上限 | `/help` | 显示命令帮助 |
 | `MAX_TOOL_OUTPUT_CHARS` / `AGENT_DATA_DIR` | `1500` / `data` | 工具输出截断上限 / 落盘根目录 | `/quit` `/exit` | 优雅关闭连接池并退出 |
@@ -104,7 +104,7 @@ flowchart TD
 | `src/config.py` | 零依赖 `.env` 解析、`AgentConfig` 配置校验与占位符 API Key 拦截 |
 | `src/agent.py` | `MiniAgent.run_turn` 主循环（`max_rounds=8`）、首轮失败回滚、检查点落盘与 `build_agent` 装配 |
 | `src/llm_client.py` | `BaseLLMClient`、`OpenAICompatibleClient`（SSE 拼包/`stream_options` 降级/首包前重试）与 `MockLLMClient` |
-| `src/parser.py` | 提取 `reasoning_content` / `<thought>` / 工具前过渡语，容错捕获畸形 JSON 为 `parse_error` |
+| `src/parser.py` | 提取 `reasoning_content` / `<thought>`/`<think>` / 工具前过渡语，容错捕获畸形 JSON 为 `parse_error` |
 | `src/tools.py` | 纯标准库 JSON Schema 校验、`asyncio.gather` 保序并发、幂等重试守门与 4 个精简内置工具 |
 | `src/session.py` | `session_id` 路径安全清洗 + SHA-1 防碰撞、`tmp + fsync + os.replace` 原子读写 |
 | `src/context.py` | CJK/ASCII 加权 Token 估算、工具输出截断、原子交互组淘汰与规则滚动摘要 |
@@ -128,7 +128,7 @@ flowchart TD
 2. **并发调度、非幂等重试与幂等键边界**：单轮独立工具经 `asyncio.gather` 并发执行（同步函数走 `asyncio.to_thread`）并严格按原始 `tool_call_id` 顺序回填。框架层通过 `ToolSpec.idempotent=False` 对 `todo` 强制锁定 `max_retries=0`，杜绝传输层盲重试；**但需坦诚说明边界**：若写操作已在下游成功却在回包阶段超时，LLM 下一轮收到超时错误后自身仍可能决定再调一次。生产环境需在业务侧引入**幂等键（Idempotency Key，如 `session_id + turn_id + tool_call_id`）**去重，并在超时提示中引导模型先查再写（如先执行 `todo(list)`）。
 3. **流式 SSE 兼容、首包前重试与多轮防粘连**：按 `delta.tool_calls[].index` 增量拼包；遇不支持 `stream_options` 的网关返回 400 自动去字段降级重发；流末无 `usage` 时启用 CJK/ASCII 本地兜底估算。仅在 `emitted_any_chunk == False` 且遇 `429`/`5xx`/网络超时时退避重试，已吐字后严禁重发；工具轮若流式输出了无换行过渡语，通过 `_emit("\n")` 自动换行防止与下轮终态回复粘连。
 4. **Context 治理（进 Context vs 仅留 Trace、原子组淘汰与确定性摘要）**：
-   - **信息分层**：Static System Prompt + Tools Schema、`[历史对话摘要]`、`user`/`assistant` 最终回复、`assistant(tool_calls, content=None)` 及截断后（默认 `1500` 字）的 `role="tool"` 进入 LLM Context；中间思考（`reasoning_content`/`<thought>`/过渡语）、耗时、Token 账单、重试次数与截断标记**仅写入 Trace**，避免挤占上下文窗口。
+   - **信息分层**：Static System Prompt + Tools Schema、`[历史对话摘要]`、`user`/`assistant` 最终回复、`assistant(tool_calls, content=None)` 及截断后（默认 `1500` 字）的 `role="tool"` 进入 LLM Context；中间思考（`reasoning_content`/`<thought>`/`<think>`/过渡语）、耗时、Token 账单、重试次数与截断标记**仅写入 Trace**，避免挤占上下文窗口。
    - **原子交互组与规则摘要**：按 `user` 切分完整原子组 `[user, assistant(tool_calls), tool..., assistant]`，超预算时从最旧整组淘汰（恒保留当前组），绝不拆散工具调用对引发 400。被淘汰组由 `src/context.py` 的确定性规则函数 `_summarize_group()` 提取 `问:... | 工具:... | 答:...` 单行摘要并滚动写入 `session.summary`（上限 `800` 字），**不额外调用 LLM**——零额外延迟与费用、不会触发递归循环、100% 离线可复现，契合“基础压缩”边界；生产可演进为回合结束后的异步 LLM 摘要任务。
 5. **持久化可靠性与工具存储解耦**：`SessionStore` 对 `session_id` 做路径安全清洗与 SHA-1 防碰撞处理，读取时对损坏 JSON 文件执行安全兜底避免崩溃，写入采用 `tmp + fsync + os.replace` 原子替换以防半写破坏会话状态；`search` 以纯内存静态 Mock 满足零外部依赖离线评测，其工具契约与核心编排解耦，按需替换注册 handler 或底层存储接口即可平滑对接真实搜索服务与数据库，无需改动主循环。
 
@@ -147,7 +147,7 @@ flowchart TD
    [2] system : [历史对话摘要]                          # session.summary 非空时注入，常规轮次稳定
    [3] history: 近期完整原子交互组（含当前 user 输入）    # 顺序追加 user / assistant(tool_calls) / tool / assistant
    ```
-3. **存与不存的边界**：`user` / `assistant` 最终回复、`assistant(tool_calls, content=None)` 及截断后 `role="tool"` 存入会话历史；思考过程（`reasoning_content` / `<thought>`）、过渡语与耗时/Token 统计**仅进 Trace**，不回灌上下文窗口。
+3. **存与不存的边界**：`user` / `assistant` 最终回复、`assistant(tool_calls, content=None)` 及截断后 `role="tool"` 存入会话历史；思考过程（`reasoning_content` / `<thought>` / `<think>`）、过渡语与耗时/Token 统计**仅进 Trace**，不回灌上下文窗口。
 4. **超限压缩**：将工具 Schema Token 一并计入 `max_context_tokens` 预算；超限时按 `user` 边界整组淘汰最旧交互组并滚动生成确定性单行摘要（`session.summary` 上限 `800` 字），绝不拆散 `assistant(tool_calls)` 与 `role="tool"` 配对；若仅剩当前单组仍超预算，则保留配对完整并逐步压缩旧工具结果长度。
 
 ### 3.2 扩展设计：跨会话 Long-Term Memory（召回时机与放置权衡）

@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-_THOUGHT_RE = re.compile(r"<thought>(.*?)</thought>", re.IGNORECASE | re.DOTALL)
+_THOUGHT_RE = re.compile(r"<(thought|think)>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
 
 
 @dataclass(slots=True)
@@ -56,7 +56,7 @@ def parse_llm_response(
     """Extract thoughts/reasoning, parse tool call JSON safely, and separate intermediate narration."""
     raw_content = content or ""
     thoughts = [reasoning_content.strip()] if reasoning_content and reasoning_content.strip() else []
-    thoughts.extend(m.group(1).strip() for m in _THOUGHT_RE.finditer(raw_content) if m.group(1).strip())
+    thoughts.extend(m.group(2).strip() for m in _THOUGHT_RE.finditer(raw_content) if m.group(2).strip())
     clean_content = _THOUGHT_RE.sub("", raw_content).strip()
 
     tool_calls: list[ToolCallRequest] = []

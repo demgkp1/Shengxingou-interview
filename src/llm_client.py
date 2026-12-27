@@ -26,6 +26,23 @@ _CITY_TRAIL_RE = re.compile(r"(?:今天|今日|明天|明日|后天|现在|目�
 _CITY_LEAD_RE = re.compile(r"^(?:请问|请|帮我|帮忙|麻烦|我想知道|想知道|我想|我要|告诉我|想|先|再|顺便|同时|还有|以及|并且|并|查询|查一下|查一查|查查|查|看一下|看一看|看看|看|问一下|问问|问|了解|搜索|获取|一下|下|今天|今日|明天|明日|后天|现在|目前|当前|最近|本周|这周|关于|的)+")
 _CITY_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,8}|[A-Za-z][A-Za-z\s-]{1,20}")
 _MATH_RE = re.compile(r"(?:\(\s*)*\d+(?:\.\d+)?(?:\s*\))*(?:\s*[\+\-\*\/]\s*(?:\(\s*)*\d+(?:\.\d+)?(?:\s*\))*)+")
+_TODO_ADD_RE = re.compile(
+    r"(?:记(?:个|一个|条|一条)?待办|记一下|添加(?:到)?待办|新增待办|加入(?:到)?待办|记入待办|add\s+todo)",
+    re.IGNORECASE,
+)
+_TODO_SUFFIX_RE = re.compile(
+    r"[ ，,、：:]*?(?:(?:加入|加入到|添加|添加到|新增|记入|记(?:个|一个|条|一条)?)待办|记一下)[ ，,。.!！?？]*$"
+)
+_TODO_PREFIX_RE = re.compile(r".*?(?:add\s+todo|记一下|待办|todo|把)\s*[:：]?\s*", re.IGNORECASE)
+
+
+def _extract_todo_item(text: str) -> str:
+    if _TODO_SUFFIX_RE.search(text):
+        cleaned = _TODO_SUFFIX_RE.sub("", text).strip(" ，,。.「」\"'")
+        extracted = re.sub(r".*?把\s*", "", cleaned, count=1).strip(" ，,。.「」\"'")
+        return extracted or cleaned or text or "跟进待办"
+    extracted = _TODO_PREFIX_RE.sub("", text, count=1).strip(" ，,。.「」\"'")
+    return extracted or text or "跟进待办"
 
 
 def _extract_city(text: str) -> str:
@@ -250,7 +267,7 @@ class MockLLMClient(BaseLLMClient):
             return LLMResponse(f"结合此前对话 {'、'.join(f'「{u[:24]}」' for u in prior[-3:])}，针对「{text}」：以上是前面已处理的核心上下文。", reasoning_content="多轮回顾，直接回复。", finish_reason="stop")
         city = _extract_city(text)
         has_w, has_t = "天气" in text, any(k in text.lower() for k in ("待办", "记一下", "todo"))
-        item = re.sub(r".*?(?:把|记一下|待办|todo)\s*[:：]?\s*", "", re.sub(r"(?:加入|添加到|记入)待办$", "", text), count=1, flags=re.I).strip(" ，,。.「」\"'") or text or "跟进待办"
+        item = _extract_todo_item(text)
         if has_w and has_t:
             return LLMResponse("", [self._call("get_weather", {"city": city}), self._call("todo", {"action": "add", "item": item})], f"并行查询{city}天气并新增待办。", finish_reason="tool_calls")
         if any(k in text for k in ("报错", "错误", "故障")):
@@ -264,7 +281,16 @@ class MockLLMClient(BaseLLMClient):
             return LLMResponse("", [self._call("search", {"query": q})], f"检索资料：{q}", finish_reason="tool_calls")
         if has_t or "周报" in text:
             tid = max(1, int(m.group(0))) if (m := re.search(r"\d+", text)) else 1
-            args = {"action": "list"} if any(k in text for k in ("列出", "查看", "有哪些")) else ({"action": "complete", "todo_id": tid} if "完成" in text else ({"action": "delete", "todo_id": tid} if "删除" in text else {"action": "add", "item": item}))
+            if any(k in text for k in ("列出", "查看", "有哪些")):
+                args: dict[str, Any] = {"action": "list"}
+            elif _TODO_ADD_RE.search(text):
+                args = {"action": "add", "item": item}
+            elif "完成" in text:
+                args = {"action": "complete", "todo_id": tid}
+            elif "删除" in text:
+                args = {"action": "delete", "todo_id": tid}
+            else:
+                args = {"action": "add", "item": item}
             return LLMResponse("", [self._call("todo", args)], f"操作待办：{args}", finish_reason="tool_calls")
         reply = f"收到！结合前文「{prior[-1][:24]}」，关于「{text}」我已记住上下文，欢迎继续追问或调用工具。" if prior else "你好！当前为离线 Mock 模式，可测试天气、计算、搜索、待办或输入“测试错误”体验自动恢复。"
         return LLMResponse(reply, reasoning_content="无需调用工具，直接回复。", finish_reason="stop")

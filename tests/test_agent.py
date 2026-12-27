@@ -3,24 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import httpx
 
+import main as cli_main
 from src.agent import MiniAgent, build_agent
 from src.config import AgentConfig, load_config, load_dotenv
 from src.context import ContextManager, estimate_tokens
-from src.llm_client import LLMResponse, MockLLMClient, OpenAICompatibleClient, TokenUsage
+from src.llm_client import BaseLLMClient, LLMResponse, MockLLMClient, OpenAICompatibleClient, TokenUsage
 from src.parser import RawToolCall, ToolCallRequest, parse_llm_response
 from src.session import SessionData, SessionStore
 from src.tools import ToolContext, ToolExecutionResult, ToolRegistry, ToolSpec, build_default_registry, validate_arguments
+from src.trace import TraceEvent, TurnTrace
 
 
 def _sse(payload: dict[str, Any] | str) -> bytes:
@@ -520,6 +524,138 @@ class MiniAgentTestCase(unittest.IsolatedAsyncioTestCase):
         t_def = r_def.trace.tool_calls()[0]
         self.assertEqual((t_def.tool_name, t_def.arguments, t_def.status), ("get_weather", {"city": "北京"}, "ok"))
         self.assertIn("北京", r_def.reply)
+
+    # 21. MockLLMClient todo action priority (explicit add beats embedded 完成/删除) & complete/delete
+    async def test_mock_todo_action_priority_and_item_extraction(self) -> None:
+        cfg = AgentConfig(data_dir=Path(self.td) / "data", tool_timeout_seconds=2.0)
+        agent = build_agent(cfg, use_mock=True)
+        self.addAsyncCleanup(agent.aclose)
+
+        for prompt, expected_item in (
+            ("记待办：完成本周后端周报", "完成本周后端周报"),
+            ("记待办：删除旧日志", "删除旧日志"),
+            ("把完成周报加入待办", "完成周报"),
+            ("写周报记待办", "写周报"),
+        ):
+            r = await agent.run_turn("todo_prio", prompt)
+            tc = r.trace.tool_calls()[0]
+            self.assertEqual((tc.tool_name, tc.status, tc.arguments), ("todo", "ok", {"action": "add", "item": expected_item}))
+
+        r_lst = await agent.run_turn("todo_prio", "列出待办")
+        self.assertEqual((r_lst.trace.tool_calls()[0].arguments, r_lst.trace.tool_calls()[0].result["total"]), ({"action": "list"}, 4))
+
+        r_cmp = await agent.run_turn("todo_prio", "完成待办 1")
+        r_cmp2 = await agent.run_turn("todo_prio", "把待办 2 标记为完成")
+        r_del = await agent.run_turn("todo_prio", "删除待办 1")
+        self.assertEqual((r_cmp.trace.tool_calls()[0].status, r_cmp.trace.tool_calls()[0].arguments), ("ok", {"action": "complete", "todo_id": 1}))
+        self.assertEqual((r_cmp2.trace.tool_calls()[0].status, r_cmp2.trace.tool_calls()[0].arguments), ("ok", {"action": "complete", "todo_id": 2}))
+        self.assertEqual((r_del.trace.tool_calls()[0].status, r_del.trace.tool_calls()[0].arguments), ("ok", {"action": "delete", "todo_id": 1}))
+        todos = agent.session_store.load("todo_prio").todos
+        self.assertEqual([(t["id"], t["done"], t["item"]) for t in todos], [(2, True, "删除旧日志"), (3, False, "完成周报"), (4, False, "写周报")])
+
+    # 22. <think>...</think> cross-chunk streaming filter, literal '<' preservation & parser extraction
+    async def test_think_tag_streaming_filter_and_parser(self) -> None:
+        p1 = parse_llm_response("<think>分析 1 < 2</think>结论：1 < 2")
+        self.assertEqual((p1.thought, p1.final_answer), ("分析 1 < 2", "结论：1 < 2"))
+        p2 = parse_llm_response("<THINK>步1</think><thought>步2</thought>最终答案")
+        self.assertEqual((p2.thought, p2.final_answer), ("步1\n步2", "最终答案"))
+        p3 = parse_llm_response("<think>未配对</thought>正文")
+        self.assertEqual((p3.thought, p3.final_answer), (None, "<think>未配对</thought>正文"))
+
+        agent, _ = self._make_agent(self.td, [
+            _resp("<think>推理含</thought>不早退</think>结果：1 < 2 且 <tag> 保留"),
+            _resp("<think>仅内部思考</think>"),
+            _resp("比较 1 < 2 和 <this is text>"),
+        ], chunk_size=2)
+        s1, s2, s3 = [], [], []
+        r1 = await agent.run_turn("think", "t1", on_chunk=s1.append)
+        r2 = await agent.run_turn("think", "t2", on_chunk=s2.append)
+        r3 = await agent.run_turn("think", "t3", on_chunk=s3.append)
+        self.assertEqual(("".join(s1), r1.reply), ("结果：1 < 2 且 <tag> 保留", "结果：1 < 2 且 <tag> 保留"))
+        self.assertEqual([e for e in r1.trace.events if e.step_type == "llm_call"][0].thought, "推理含</thought>不早退")
+        self.assertEqual(("".join(s2), r2.reply), ("", "（模型未返回有效内容）"))
+        self.assertEqual([e for e in r2.trace.events if e.step_type == "llm_call"][0].thought, "仅内部思考")
+        self.assertEqual(("".join(s3), r3.reply), ("比较 1 < 2 和 <this is text>", "比较 1 < 2 和 <this is text>"))
+
+    # 23. parse_error malformed tool args stored as valid JSON in history without breaking next-round self-repair
+    async def test_malformed_tool_args_stored_as_valid_json_in_history(self) -> None:
+        agent, mock = self._make_agent(self.td, [
+            _resp(calls=[_tc("b1", "calculator", "{bad json"), _tc("b2", "calculator", "[1, 2]")]),
+            _resp(calls=[_tc("ok1", "calculator", {"expression": "8 * 9"})]),
+            _resp("自愈后结果为 72。"),
+        ])
+        resp = await agent.run_turn("bad_hist", "算 8 * 9")
+        self.assertEqual((resp.rounds_used, resp.reply), (3, "自愈后结果为 72。"))
+        self.assertEqual([e.status for e in resp.trace.tool_calls()], ["parse_error", "parse_error", "ok"])
+        self.assertEqual(resp.trace.tool_calls()[2].result["result"], 72)
+
+        for msgs in (agent.session_store.load("bad_hist").messages, mock.recorded_calls[1]["messages"]):
+            asst = next(m for m in msgs if m.get("role") == "assistant" and m.get("tool_calls"))
+            decoded = [json.loads(tc["function"]["arguments"]) for tc in asst["tool_calls"]]
+            self.assertEqual(decoded, [{"_malformed_arguments": "{bad json"}, {"_malformed_arguments": "[1, 2]"}])
+        r2_tools = [json.loads(m["content"]) for m in mock.recorded_calls[1]["messages"] if m.get("role") == "tool"]
+        self.assertEqual([(t["ok"], t["error_type"]) for t in r2_tools], [(False, "parse_error"), (False, "parse_error")])
+
+    # 24. CLI build_parser, _handle_command, _run_turn (stream vs fallback) & TurnTrace.format_summary
+    async def test_cli_parser_commands_run_turn_and_trace_summary(self) -> None:
+        p = cli_main.build_parser()
+        d_args = p.parse_args([])
+        c_args = p.parse_args(["--session", "s1", "--mock", "--trace", "--data-dir", "/tmp/x"])
+        self.assertEqual((d_args.session, d_args.mock, d_args.trace, d_args.data_dir), ("default", False, False, None))
+        self.assertEqual((c_args.session, c_args.mock, c_args.trace, c_args.data_dir), ("s1", True, True, "/tmp/x"))
+
+        agent, _ = self._make_agent(self.td, [_resp("流式回复内容"), _resp("<think>仅思考</think>")], chunk_size=3)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            sid, verb, stop = cli_main._handle_command("/session work", agent, "default", False)
+            self.assertEqual((sid, verb, stop), ("work", False, False))
+            s = agent.session_store.load(sid)
+            s.todos.append({"id": 1, "item": "完成评审", "done": False})
+            agent.session_store.save(s)
+            sid, verb, stop = cli_main._handle_command("/sessions", agent, sid, verb)
+            sid, verb, stop = cli_main._handle_command("/todos", agent, sid, verb)
+            sid, verb, stop = cli_main._handle_command("/trace on", agent, sid, verb)
+            self.assertTrue(verb)
+            sid, verb, stop = cli_main._handle_command("/trace off", agent, sid, verb)
+            self.assertFalse(verb)
+            sid, verb, stop = cli_main._handle_command("/reset", agent, sid, verb)
+            sid, verb, stop = cli_main._handle_command("/todos", agent, sid, verb)
+            _, _, stop_q = cli_main._handle_command("/quit", agent, sid, verb)
+            self.assertTrue(stop_q)
+        cmd_out = buf.getvalue()
+        for expected in ("Switched to session 'work'", "work (active)", "完成评审", "Verbose trace: ON.", "Verbose trace: OFF.", "Session 'work' reset.", "No todos in 'work'."):
+            self.assertIn(expected, cmd_out)
+
+        stream_buf = io.StringIO()
+        with redirect_stdout(stream_buf):
+            await cli_main._run_turn(agent, "cli_s", "hi", verbose=False)
+        self.assertEqual((stream_buf.getvalue().count("Assistant > "), stream_buf.getvalue().count("流式回复内容")), (1, 1))
+        self.assertIn("[Trace ", stream_buf.getvalue())
+
+        fallback_buf = io.StringIO()
+        with redirect_stdout(fallback_buf):
+            await cli_main._run_turn(agent, "cli_s", "think", verbose=False)
+        self.assertEqual(fallback_buf.getvalue().count("Assistant > （模型未返回有效内容）"), 1)
+
+        class _SilentLLM(BaseLLMClient):
+            async def stream_chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, on_chunk: Any = None) -> LLMResponse:
+                return LLMResponse("非流式兜底回复", usage=TokenUsage(10, 5, 15, estimated=False))
+
+        silent_agent = build_agent(AgentConfig(data_dir=Path(self.td) / "data2"), llm_client=_SilentLLM())
+        self.addAsyncCleanup(silent_agent.aclose)
+        silent_buf = io.StringIO()
+        with redirect_stdout(silent_buf):
+            await cli_main._run_turn(silent_agent, "cli_ns", "hi", verbose=False)
+        self.assertEqual(silent_buf.getvalue().count("Assistant > 非流式兜底回复"), 1)
+
+        tr = TurnTrace("tr01", "s1", "hello", total_duration_ms=42.5)
+        tr.add_event(TraceEvent("tr01", "s1", 1, "context_compress", "2026-01-01T00:00:00Z", metadata={"evicted_groups": 2, "estimated_tokens": 120}))
+        tr.add_event(TraceEvent("tr01", "s1", 1, "llm_call", "2026-01-01T00:00:00Z", 12.0, "ok", thought="隐藏推理", prompt_tokens=30, completion_tokens=10, total_tokens=40, token_estimated=True, retry_count=1, metadata={"tool_call_count": 1}))
+        tr.add_event(TraceEvent("tr01", "s1", 1, "tool_call", "2026-01-01T00:00:00Z", 5.0, "runtime_error", tool_name="calculator", arguments={"expression": "1/0"}, result={"v": 1}, error="除数不能为零", metadata={"truncated": True}))
+        brief, verbose_txt = tr.format_summary(verbose=False), tr.format_summary(verbose=True)
+        self.assertTrue("(est)" in brief and "evicted_groups=2" in brief and "[truncated]" in brief and "args=" in brief and "error: 除数不能为零" in brief)
+        self.assertTrue("thought:" not in brief and "result:" not in brief)
+        self.assertTrue("thought: 隐藏推理" in verbose_txt and "args: {\"expression\": \"1/0\"}" in verbose_txt and "result: {\"v\": 1}" in verbose_txt and "error: 除数不能为零" in verbose_txt)
 
 
 if __name__ == "__main__":

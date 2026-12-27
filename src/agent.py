@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import time
 import uuid
 from dataclasses import dataclass
@@ -31,46 +32,50 @@ async def _emit(on_chunk: ChunkCallback | None, text: str) -> None:
 
 
 class _ThoughtStreamFilter:
-    """Strip <thought>...</thought> blocks from streamed chunks (handles split tags)."""
+    """Strip <thought>...</thought> and <think>...</think> blocks from streamed chunks."""
 
-    _OPEN = "<thought>"
-    _CLOSE = "</thought>"
+    _TAGS: tuple[tuple[str, str], ...] = (("<thought>", "</thought>"), ("<think>", "</think>"))
+    _OPEN_TAGS: tuple[str, ...] = ("<thought>", "<think>")
 
     def __init__(self) -> None:
-        self._in_thought = False
+        self._close_tag: str | None = None
         self._buf = ""
         self.emitted = False
         self.ends_with_newline = False
 
     @staticmethod
-    def _partial_tag_len(lower_text: str, tag: str) -> int:
-        for n in range(min(len(tag) - 1, len(lower_text)), 0, -1):
-            if lower_text.endswith(tag[:n]):
-                return n
-        return 0
+    def _partial_tag_len(lower_text: str, tags: tuple[str, ...]) -> int:
+        best = 0
+        for tag in tags:
+            for n in range(min(len(tag) - 1, len(lower_text)), best, -1):
+                if lower_text.endswith(tag[:n]):
+                    best = n
+                    break
+        return best
 
     def feed(self, chunk: str) -> str:
         self._buf += chunk
         out: list[str] = []
         while self._buf:
             low = self._buf.lower()
-            if self._in_thought:
-                end = low.find(self._CLOSE)
+            if self._close_tag is not None:
+                end = low.find(self._close_tag)
                 if end != -1:
-                    self._buf = self._buf[end + len(self._CLOSE) :]
-                    self._in_thought = False
+                    self._buf = self._buf[end + len(self._close_tag) :]
+                    self._close_tag = None
                     continue
-                keep = self._partial_tag_len(low, self._CLOSE)
+                keep = self._partial_tag_len(low, (self._close_tag,))
                 self._buf = self._buf[len(self._buf) - keep :] if keep else ""
                 break
-            start = low.find(self._OPEN)
-            if start != -1:
+            matches = [(pos, o, c) for o, c in self._TAGS if (pos := low.find(o)) != -1]
+            if matches:
+                start, open_tag, close_tag = min(matches, key=lambda x: x[0])
                 if start > 0:
                     out.append(self._buf[:start])
-                self._buf = self._buf[start + len(self._OPEN) :]
-                self._in_thought = True
+                self._buf = self._buf[start + len(open_tag) :]
+                self._close_tag = close_tag
                 continue
-            keep = self._partial_tag_len(low, self._OPEN)
+            keep = self._partial_tag_len(low, self._OPEN_TAGS)
             emit_end = len(self._buf) - keep
             if emit_end > 0:
                 out.append(self._buf[:emit_end])
@@ -83,7 +88,7 @@ class _ThoughtStreamFilter:
         return piece
 
     def flush(self) -> str:
-        if self._in_thought or not self._buf:
+        if self._close_tag is not None or not self._buf:
             self._buf = ""
             return ""
         piece, self._buf = self._buf, ""
@@ -219,7 +224,18 @@ class MiniAgent:
                 "role": "assistant",
                 "content": None,
                 "tool_calls": [
-                    {"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.raw_arguments}}
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": (
+                                json.dumps({"_malformed_arguments": tc.raw_arguments}, ensure_ascii=False)
+                                if tc.parse_error
+                                else tc.raw_arguments
+                            ),
+                        },
+                    }
                     for tc in parsed.tool_calls
                 ],
             })

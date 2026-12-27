@@ -116,9 +116,10 @@ class UnifiedDownlinkCommand:
 1. **入站映射（主板异构帧 → `UnifiedUplinkEvent`）**：
    - 例如主板 A 发送「4B 魔数 + 1B 类型 + 4B seq + 16k Opus 负载」二进制帧，其中唤醒为特定类型码 `0x01`；主板 B 发送 JSON 控制包 + Base64 编码 PCM，并携带端侧 VAD `is_final` 标志。
    - 接入层在握手鉴权时锁定该连接的 `device_model`，路由至对应 `DeviceProtocolAdapter.decode()` 完成拆包、Base64 解码、时间基对齐、序列号提取，并统一翻译为 `WAKEUP` / `AUDIO_FRAME` / `UTTERANCE_END`。非通用字段（如电量、麦克风阵列角度）归入 `ext`，不污染核心强契约。
+   - **`turn_id` 归属与 Barge-in 防串轮闭环**：`turn_id` 由 `DeviceGateway`/`DialogOrchestrator` 按轮次统一生成并绑定（若主板自带会话序号则做映射校验，避免适配器私存轮次态）。收到 `INTERRUPT` 或新 `WAKEUP` 时，`DialogOrchestrator` 立即通知 `AsrRouter` 取消并关闭旧 `AsrSession` 音频流，同时按 `turn_id` 丢弃旧轮迟到的 `partial`/`final` 转写，防止上一句残留结果串轮触发播报。
 2. **取舍一：编码能力协商，而非网关无脑强转 PCM**：
    - 如果网关把所有机型的音频一律解码成 PCM 再送 ASR，会带来不必要的 CPU 开销与内网带宽膨胀。
-   - 统一模型保留 `AudioSpec`，同时每个 `AsrProviderAdapter` 声明 `supported_codecs()`。若主板编码与目标 ASR 原生支持集存在交集（例如双方均支持 16kHz Opus），**直接零转码透传**；仅在格式不兼容（如私有压缩格式或 8kHz 音频）时，由适配层按需串联无状态 `AudioTranscoder` 转为 16kHz 16-bit PCM。
+   - 统一模型保留 `AudioSpec`，同时每个 `AsrProviderAdapter` 声明 `supported_codecs()`。若主板编码与目标 ASR 原生支持集存在交集（例如双方均支持 16kHz Opus），**直接零转码透传**；仅在格式不兼容（如私有压缩格式或 8kHz 音频）时，由适配层按需串联无状态 `AudioTranscoder` 转为 16kHz 16-bit PCM。若主板推 Opus 走主厂直通（环形缓冲缓存原始 Opus 帧），切备至仅支持 PCM 的备厂时也沿重放路径按需动态转码，避免主备编码差异导致切流失败（见第 4.2 节）。
 3. **取舍二：下行能力矩阵静默降级，而非核心判断硬件外设**：
    - 硬件产品线跨度大（低端主板可能没有 RGB 灯带或不支持流式分片 TTS）。每个主板适配器显式声明 `DeviceCapabilities(supports_led, supports_barge_in, supports_streaming_tts, ...)`。
    - `CommandDispatcher` 下发统一指令后，若目标主板不支持某项辅助动作，由其 `encode()` 内部按能力矩阵安全忽略或折叠（例如把流式分片退化为整句音频 URL 下发），对话编排层无需关心机型外设差异。
@@ -141,7 +142,7 @@ class UnifiedDownlinkCommand:
 - **物理隔舱（Per-Provider Bulkhead）**：每个 ASR 厂商拥有独立的并发信号量上限与 HTTP/WS 连接池，单厂商满载只触发自身快速拒绝。
 - **双阶段健康治理（探活 + 运行期熔断）**：
   - 每个厂商独立维护滑动窗口熔断器（统计近 30s 首包超时率、5xx/429 率，达到阈值进入 `OPEN`，冷却后 `HALF_OPEN` 放行少量探针）。
-  - **首包前失败无缝切备**：接入层为进行中轮次保留最近约 1.5s 的短期音频环形缓冲；若主厂商在建连或首包前超时/报错，`AsrRouter` 立即切至备选厂商并重放缓冲帧，对用户无感。
+  - **首包前失败无缝切备**：接入层为进行中轮次保留最近约 `1.5s` 的原始音频环形缓冲（缓冲时长须大于主厂首包超时阈值，如 `800ms–1000ms`，避免切备重放截断句首）；若主厂商在建连或首包前超时/报错，`AsrRouter` 立即切至备选厂商并重放缓冲帧——当主板推 Opus 直通主厂而备厂仅支持 PCM 时，重放路径按需经过无状态 `AudioTranscoder` 动态转码后再送备厂，对用户无感。
   - **首包后失败或全厂商不可用快速兜底**：若已向下游吐出中间态后主连接中断，不强行半路换厂拼接（避免语序撕裂），直接向编排层抛出统一降级信号，由 `CommandDispatcher` 下发兜底播报（如“网络开小差了，请再说一次”），快速释放当前 `turn_id` 状态。
 
 ---
